@@ -1,0 +1,49 @@
+name: Check blocking and streamed Responses on macOS for Codewhale 7824
+on:
+  push:
+    branches: [verify/7824-responses-macos-dec18]
+permissions:
+  contents: read
+jobs:
+  responses:
+    runs-on: macos-latest
+    timeout-minutes: 105
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_MIN_STACK: '8388608'
+      CHECKED_SOURCE: '5937c1b831897179603d04a2731eb9190d685194'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.CHECKED_SOURCE }}
+          persist-credentials: false
+      - name: Verify the submitted commit
+        run: |
+          uname -m
+          sw_vers -productVersion
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CHECKED_SOURCE"
+      - name: Select the repository toolchain
+        run: rustup toolchain install
+      - name: Check the timeout budget and the Responses adapters
+        run: |
+          set -euo pipefail
+          tests=(
+            responses_keepalives_do_not_extend_the_non_streaming_envelope
+            non_streaming_envelope_bounds_a_stalled_provider
+            pinned_request_total_survives_the_shared_retry_envelope
+            concentrate_responses_request_matches_the_documented_contract
+            codewhale_responses_catalog_row_dispatches_to_responses_endpoint
+            opencode_zen_responses_request_uses_responses_route_without_oauth_headers
+          )
+          log=$(mktemp)
+          sh scripts/with-hermetic-test-home.sh cargo test --locked -p codewhale-engine --lib -- "${tests[@]}" --test-threads=1 2>&1 | tee "$log"
+          for case_name in "${tests[@]}"; do
+            grep -F "::${case_name} ... ok" "$log"
+          done
+          grep -F "test result: ok. 6 passed; 0 failed" "$log"
