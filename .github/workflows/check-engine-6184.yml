@@ -24,10 +24,10 @@ jobs:
         with:
           shared-key: engine-clippy
           cache-on-failure: true
-      - name: Format and check the engine library
+      - name: Format and check all engine targets with all features
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 5937c1b831897179603d04a2731eb9190d685194
           cargo fmt --all -- --check
-          cargo clippy --locked -p codewhale-engine --lib --no-deps -- \
+          cargo clippy --locked -p codewhale-engine --all-features --all-targets --no-deps -- \
             -D warnings -A clippy::uninlined_format_args -A clippy::too_many_arguments -A clippy::unnecessary_map_or
