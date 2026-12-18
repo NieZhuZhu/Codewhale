@@ -2065,3 +2065,190 @@ async fn assert_modelstudio_request_truth(streaming: bool) {
     assert!(proxied.get("preserve_thinking").is_none(), "{proxied}");
     assert!(proxied.get("reasoning_effort").is_none(), "{proxied}");
 }
+
+#[tokio::test]
+async fn local_queue_after_responses_compaction_timeout() {
+    use crate::compaction::CompactionConfig;
+    use crate::core::engine::{Engine, EngineConfig};
+    use crate::core::events::{Event, TurnOutcomeStatus};
+    use crate::core::ops::{Op, TurnSpec, UserInputProvenance};
+    use crate::route_runtime::resolve_runtime_route;
+    use axum::response::{IntoResponse, Sse, sse::KeepAlive};
+    use codewhale_config::AppMode;
+    use codewhale_execpolicy::ApprovalMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    fn resolved_route_for_test(
+        config: &Config,
+        model: &str,
+    ) -> Box<crate::route_runtime::ResolvedRuntimeRoute> {
+        Box::new(
+            resolve_runtime_route(
+                config,
+                config.active_provider_identity().unwrap().provider,
+                Some(model),
+            )
+            .expect("resolve test route"),
+        )
+    }
+
+    fn external_user_message_op(content: &str, mode: AppMode, config: &Config) -> Op {
+        Op::SendMessage(TurnSpec {
+            profile_constitution: None,
+            max_output_tokens: None,
+            content: content.to_string(),
+            images: Vec::new(),
+            mode,
+            route: resolved_route_for_test(config, "openai/gpt-5.6-sol"),
+            compaction: Box::new(CompactionConfig::default()),
+            initial_routed_usage: Box::default(),
+            goal_objective: None,
+            goal_token_budget: None,
+            goal_status: crate::tools::goal::GoalStatus::Active,
+            reasoning_effort: None,
+            reasoning_effort_auto: false,
+            auto_model: false,
+            allow_shell: false,
+            trust_mode: false,
+            auto_approve: false,
+            approval_mode: ApprovalMode::Suggest,
+            translation_enabled: false,
+            allowed_tools: None,
+            dynamic_tools: Vec::new(),
+            hook_executor: None,
+            verbosity: None,
+            provenance: UserInputProvenance::ExternalUser,
+            input_authorship: crate::core::ops::TurnInputAuthorship::NotPerson,
+            submission_id: None,
+        })
+    }
+
+    let _env_lock = crate::test_support::lock_test_env();
+    let _cost = crate::cost_status::test_scope();
+    let _envelope = NonStreamingEnvelopeGuard::millis(2000);
+    let workspace = tempfile::tempdir().unwrap();
+    let _home = crate::test_support::EnvVarGuard::set("CODEWHALE_HOME", workspace.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let received = Arc::new(tokio::sync::Notify::new());
+    let requests = count.clone();
+    let signal = received.clone();
+    let model = "openai/gpt-5.6-sol";
+    let app = axum::Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let n = requests.fetch_add(1, Ordering::SeqCst);
+            let notify = signal.clone();
+            async move {
+                let text = body["input"].to_string();
+                eprintln!("loopback request {n}, streaming {}, contains initial {}, contains follow-up {}",body["stream"],text.contains("migration-proof"),text.contains("reply-after-timeout"));
+                assert_eq!(body["stream"],true);
+                if n == 1 {
+                    notify.notify_one();
+                    let stream = futures_util::stream::pending::<std::result::Result<axum::response::sse::Event,std::convert::Infallible>>();
+                    return Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_millis(100))).into_response();
+                }
+                if n == 2 {assert!(text.contains("reply-after-timeout") && text.contains("migration-proof"));}
+                ([("Content-Type", "text/event-stream")],concentrate_sse_fixture(model)).into_response()
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config: Config = toml::from_str(&format!(
+        r#"
+        provider = "concentrate"
+        default_text_model = "{model}"
+        [providers.concentrate]
+        base_url = "http://{address}/v1"
+        api_key = "concentrate-test-key"
+        model = "{model}"
+    "#
+    ))
+    .unwrap();
+    let (engine, handle) = Engine::new(
+        EngineConfig {
+            workspace: workspace.path().to_path_buf(),
+            snapshots_enabled: false,
+            subagents_enabled: false,
+            ..EngineConfig::default()
+        },
+        &config,
+    );
+    let runner = tokio::spawn(engine.run());
+    let wait = || async {
+        let mut rx = handle.rx_event.write().await;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("no progress")
+                .unwrap();
+            match ev {
+                Event::CompactionStarted { id, auto, .. } => {
+                    eprintln!("compaction started {id} auto={auto}")
+                }
+                Event::CompactionFailed { id, auto, message } => {
+                    eprintln!("compaction failed {id} auto={auto} {message}")
+                }
+                Event::TurnComplete {
+                    compaction_id,
+                    status,
+                    error,
+                    ..
+                } => {
+                    eprintln!("terminal {compaction_id:?} {status:?} {error:?}");
+                    return (compaction_id, status, error);
+                }
+                _ => {}
+            }
+        }
+    };
+    handle
+        .send(external_user_message_op(
+            "migration-proof",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(wait().await.1, TurnOutcomeStatus::Completed);
+    handle
+        .send(Op::CompactContext {
+            id: "compact-pings".into(),
+            route: resolved_route_for_test(&config, model),
+            compaction: Box::new(CompactionConfig::default()),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), received.notified())
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    handle
+        .send(external_user_message_op(
+            "reply-after-timeout",
+            AppMode::Agent,
+            &config,
+        ))
+        .await
+        .unwrap();
+    eprintln!("queued follow-up during pings");
+    let (id, status, error) = wait().await;
+    eprintln!("compaction settled after {:?}", started.elapsed());
+    assert_eq!(id.as_deref(), Some("compact-pings"));
+    assert_eq!(status, TurnOutcomeStatus::Failed);
+    assert!(error.is_some());
+    assert_eq!(wait().await.1, TurnOutcomeStatus::Completed);
+    let snap = handle.get_session_snapshot().await.unwrap();
+    assert!(
+        !snap
+            .messages
+            .iter()
+            .any(crate::compaction::is_compaction_checkpoint_message)
+    );
+    let text = serde_json::to_string(&snap.messages).unwrap();
+    assert!(text.contains("migration-proof") && text.contains("reply-after-timeout"));
+    assert_eq!(text.matches("ok from stub").count(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    runner.abort();
+    server.abort();
+}
