@@ -1,0 +1,33 @@
+name: Check engine at the Responses candidate
+on:
+  push:
+    branches: [verify/6184-responses-engine-check-dec18]
+permissions:
+  contents: read
+jobs:
+  loopback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUST_MIN_STACK: 8388608
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 5937c1b831897179603d04a2731eb9190d685194
+      - name: Install Linux build dependencies
+        run: bash scripts/ci/ci-apt-install.sh libdbus-1-dev pkg-config
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: engine-clippy
+          cache-on-failure: true
+      - name: Format and check the engine library
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5937c1b831897179603d04a2731eb9190d685194
+          cargo fmt --all -- --check
+          cargo clippy --locked -p codewhale-engine --lib --no-deps -- \
+            -D warnings -A clippy::uninlined_format_args -A clippy::too_many_arguments -A clippy::unnecessary_map_or
