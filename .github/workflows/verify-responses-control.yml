@@ -1,0 +1,38 @@
+name: Verify blocking Responses behavior before fix
+on:
+  push:
+    branches: [verify/6184-responses-envelope-control-dec18]
+permissions:
+  contents: read
+jobs:
+  loopback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUST_MIN_STACK: 8388608
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        run: bash scripts/ci/ci-apt-install.sh libdbus-1-dev pkg-config
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: loopback-check
+          cache-on-failure: true
+      - name: Check the late completion on the original adapter
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/before-fix.log"
+          set +e
+          sh scripts/with-hermetic-test-home.sh cargo test --locked -p codewhale-engine --lib -- \
+            responses_keepalives_do_not_extend_the_non_streaming_envelope \
+            non_streaming_envelope_bounds_a_stalled_provider --nocapture --test-threads=1 2>&1 | tee "$log"
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" = 101
+          grep -F 'SSE keepalives must not keep a blocking request alive' "$log"
+          grep -F 'test result: FAILED. 1 passed; 1 failed' "$log"
